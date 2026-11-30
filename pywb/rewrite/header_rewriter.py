@@ -1,7 +1,10 @@
 from warcio.statusandheaders import StatusAndHeaders
 from warcio.timeutils import datetime_to_http_date
 from datetime import datetime, timedelta, timezone
-from six.moves.urllib.parse import urlsplit
+from urllib.parse import urlsplit
+
+from pywb.rewrite.cookie_rewriter import is_visitor_set_cookie
+from pywb.utils.refresh import rewrite_refresh
 
 
 #=============================================================================
@@ -53,6 +56,7 @@ class DefaultHeaderRewriter(object):
         'proxy-authenticate': 'keep',
 
         'public-key-pins': 'prefix',
+        'refresh': 'refresh',
         'retry-after': 'prefix',
         'server': 'prefix',
 
@@ -117,6 +121,12 @@ class DefaultHeaderRewriter(object):
             else:
                 return (name, value)
 
+        elif rule == 'refresh':
+            if self.rwinfo.is_url_rw():
+                return (name, rewrite_refresh(value, self.rwinfo.url_rewriter.rewrite))
+            else:
+                return (name, value)
+
         elif rule == 'prefix-if-content-rewrite':
             if self.rwinfo.is_content_rw:
                 return (self.header_prefix + name, value)
@@ -149,6 +159,9 @@ class DefaultHeaderRewriter(object):
         elif rule == 'cookie':
             if self.rwinfo.cookie_rewriter and self.rwinfo.is_url_rw():
                 return self.rwinfo.cookie_rewriter.rewrite(value)
+            elif is_visitor_set_cookie(value):
+                # never pass through an upstream attempt to set pywb's own visitor cookie
+                return None
             else:
                 return (name, value)
 

@@ -16,7 +16,7 @@ WORKER_MODS = {"wkr_", "sw_"}  # type: Set[str]
 
 # ============================================================================
 class BaseContentRewriter(object):
-    CHARSET_REGEX = re.compile(b'<meta[^>]*?[\s;"\']charset\s*=[\s"\']*([^\s"\'/>]*)')
+    CHARSET_REGEX = re.compile(rb"""<meta[^>]*?[\s;"']charset\s*=[\s"']*([^\s"'/>]*)""")
 
     TITLE = re.compile(r'<\s*title\s*>(.*)<\s*\/\s*title\s*>', re.M | re.I | re.S)
 
@@ -128,6 +128,10 @@ class BaseContentRewriter(object):
             text_type = 'js-proxy'
 
         if text_type == 'js' and not rwinfo.is_url_rw():
+            text_type = 'js-proxy'
+
+        # esm_ (ES modules) must skip the wombat wrapper: strict mode
+        if text_type == 'js' and rwinfo.url_rewriter.wburl.mod == 'esm_':
             text_type = 'js-proxy'
 
         rw_type = rule.get(text_type, text_type)
@@ -390,9 +394,9 @@ class StreamingRewriter(object):
 
 # ============================================================================
 class RewriteInfo(object):
-    TAG_REGEX = re.compile(b'^(\xef\xbb\xbf)?\s*\<')
-    TAG_REGEX2 = re.compile(b'^.*<[!]?\w+[\s>]')
-    JSON_REGEX = re.compile(b'^\s*[{[][{"]')  # if it starts with this then highly likely not HTML
+    TAG_REGEX = re.compile(rb'^(' + b'\xef\xbb\xbf' + rb')?\s*\<')
+    TAG_REGEX2 = re.compile(rb'^.*<[!]?\w+[\s>]')
+    JSON_REGEX = re.compile(rb'^\s*[{[][{"]')  # if it starts with this then highly likely not HTML
 
     JSONP_CONTAINS = ['callback=jQuery',
                       'callback=jsonp',
@@ -472,7 +476,7 @@ class RewriteInfo(object):
         if text_type == 'css' and mod == 'js_':
             text_type = 'css'
 
-        is_js_or_css = mod in ('js_', 'cs_')
+        is_js_or_css = mod in ('js_', 'esm_', 'cs_')
 
         # if html or no-content type, allow resolving on js, css,
         # or other templates
@@ -500,7 +504,7 @@ class RewriteInfo(object):
 
         if not is_js_or_css:
             return text_type
-        elif mod == 'js_':
+        elif mod in ('js_', 'esm_'):
             return 'js'
         else:
             return 'css'

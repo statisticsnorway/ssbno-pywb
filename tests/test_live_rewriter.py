@@ -5,10 +5,13 @@ from .base_config_test import BaseConfigTest, fmod_sl
 from pywb.warcserver.test.testutils import HttpBinLiveTests
 
 from pywb.utils.geventserver import GeventServer
+from pywb.rewrite.cookie_rewriter import VISITOR_COOKIE_NAME
+from pywb.rewrite.cookies import CookieTracker
+from mock import patch, Mock
 import pytest
 import os
 import sys
-import six
+import webtest
 
 
 # ============================================================================
@@ -17,9 +20,7 @@ def header_test_server(environ, start_response):
     if environ['PATH_INFO'] == '/unicode':
         body = b'body'
         value = u'⛄'
-        value = value.encode('utf-8')
-        if six.PY3:
-            value = value.decode('latin-1')
+        value = value.encode('utf-8').decode('latin-1')
 
         headers = [('Content-Length', str(len(body))),
                    ('x-utf-8', value)]
@@ -65,7 +66,7 @@ class TestLiveRewriter(HttpBinLiveTests, BaseConfigTest):
 
     def test_live_live_1(self, fmod_sl):
         headers = [('User-Agent', 'python'), ('Referer', 'http://localhost:80/live/other.example.com')]
-        resp = self.get('/live/{0}http://example.com/', fmod_sl, headers=headers)
+        resp = self.get('/live/{0}http://httpbin.org/html', fmod_sl, headers=headers)
         assert resp.status_int == 200
 
     def test_live_live_redirect_2(self, fmod_sl):
@@ -116,9 +117,7 @@ class TestLiveRewriter(HttpBinLiveTests, BaseConfigTest):
 
     def test_custom_unicode_header(self, fmod_sl):
         value = u'⛄'
-        value = value.encode('utf-8')
-        if six.PY3:
-            value = value.decode('latin-1')
+        value = value.encode('utf-8').decode('latin-1')
 
         resp = self.get('/live/{0}http://localhost:%s/unicode' % self.header_test_serv.port, fmod_sl)
         assert resp.headers['x-utf-8'] == value
@@ -155,15 +154,15 @@ class TestLiveRewriter(HttpBinLiveTests, BaseConfigTest):
         assert resp.json == {'title': 'Test Title'}
 
     def test_live_live_frame(self):
-        resp = self.testapp.get('/live/http://example.com/')
+        resp = self.testapp.get('/live/http://httpbin.org/html')
         assert resp.status_int == 200
         resp.charset = 'utf-8'
         #assert '<iframe ' in resp.text
         assert '"http://localhost:80/live/"' in resp.text, resp.text
-        assert '"http://example.com/"' in resp.text, resp.text
+        assert '"http://httpbin.org/html"' in resp.text, resp.text
 
     def test_live_invalid(self, fmod_sl):
-        resp = self.get('/live/{0}http://abcdef', fmod_sl, status=307)
+        resp = self.get('/live/{0}http://abcdef.invalid', fmod_sl, status=307)
         resp = resp.follow(status=400)
         assert resp.status_int == 400
 
@@ -172,9 +171,8 @@ class TestLiveRewriter(HttpBinLiveTests, BaseConfigTest):
         resp = resp.follow(status=400)
         assert resp.status_int == 400
 
-    @pytest.mark.skipif(os.environ.get('CI') is not None, reason='Skip Test on CI')
+    @patch('youtube_dl.YoutubeDL.extract_info', Mock(return_value={'id': 'DjFZyFWSt1M', 'formats': []}))
     def test_live_video_info(self):
-        pytest.importorskip('youtube_dl')
         resp = self.testapp.get('/live/vi_/https://www.youtube.com/watch?v=DjFZyFWSt1M')
         assert resp.status_int == 200
         assert resp.content_type == 'application/vnd.youtube-dl_formats+json', resp.content_type
@@ -200,4 +198,65 @@ class TestLiveRewriter(HttpBinLiveTests, BaseConfigTest):
 
         assert resp.json['headers']['Origin'] == 'http://httpbin.org'
 
+    def test_live_sec_fetch_dest_frame(self, fmod_sl):
+        headers = {'Sec-Fetch-Dest': 'iframe'}
 
+        resp = self.get('/live/{0}http://httpbin.org/get?test=headers', fmod_sl, headers=headers)
+
+        assert resp.json['headers']['Sec-Fetch-Dest'] == 'document'
+
+
+
+# ============================================================================
+class TestPerVisitorCookieTracker(BaseConfigTest):
+    @classmethod
+    def setup_class(cls):
+        cls.lint_app = False
+        super(TestPerVisitorCookieTracker, cls).setup_class('config_test.yaml')
+        cls.cookie_test_serv = GeventServer(cookie_test_server)
+
+    @classmethod
+    def teardown_class(cls):
+        cls.cookie_test_serv.stop()
+        super(TestPerVisitorCookieTracker, cls).teardown_class()
+
+    @pytest.fixture(autouse=True)
+    def example_com_subdomains(self):
+        # treat localhost and 127.0.0.1 as subdomains of example.com, so the
+        # tracker (not the client's cookie jar) carries the cookie between them
+        with patch.object(CookieTracker, 'get_subdomains', staticmethod(lambda url: ['example.com'])):
+            yield
+
+    def new_client(self):
+        return webtest.TestApp(self.app, lint=False)
+
+    def set_url(self):
+        return '/live/mp_/http://localhost:%s/' % self.cookie_test_serv.port
+
+    def other_url(self):
+        return '/live/mp_/http://127.0.0.1:%s/' % self.cookie_test_serv.port
+
+    def test_domain_cookie_per_visitor(self):
+        client_a = self.new_client()
+        client_b = self.new_client()
+
+        resp = client_a.get(self.set_url())
+        assert resp.text == 'cookie value: '
+
+        resp = client_a.get(self.other_url())
+        assert resp.text == 'cookie value: testcookie=cookie-val'
+
+        resp = client_b.get(self.other_url())
+        assert resp.text == 'cookie value: '
+
+    def test_made_up_visitor_id(self):
+        self.new_client().get(self.set_url())
+
+        cookie = VISITOR_COOKIE_NAME + '=' + 'A' * 43
+        resp = self.new_client().get(self.other_url(), headers={'Cookie': cookie})
+        assert resp.text == 'cookie value: '
+
+    def test_visitor_cookie_not_sent_upstream(self):
+        cookie = 'foo=bar; {0}={1}; baz=qux'.format(VISITOR_COOKIE_NAME, 'B' * 43)
+        resp = self.new_client().get(self.other_url(), headers={'Cookie': cookie})
+        assert resp.text == 'cookie value: foo=bar; baz=qux'
