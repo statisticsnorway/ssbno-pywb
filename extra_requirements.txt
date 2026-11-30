@@ -1,3 +1,4 @@
+pyuwsgi
 certauth
 boto3
 uwsgi
